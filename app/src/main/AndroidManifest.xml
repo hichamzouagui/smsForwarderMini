@@ -33,5 +33,9 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".SmsSentReceiver"
+            android:exported="false" />
+
     </application>
 </manifest>
