@@ -45,6 +45,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -119,6 +120,7 @@ object RulesStore {
     private const val PREFS = "sms_forwarder_prefs"
     private const val KEY_RULES = "rules"
     private const val KEY_ENABLED = "forwarding_enabled"
+    private const val KEY_ACTIVE_UNTIL = "active_until"
 
     fun loadRules(context: Context): List<Rule> {
         val raw = prefs(context).getString(KEY_RULES, null) ?: return emptyList()
@@ -139,6 +141,16 @@ object RulesStore {
     fun setForwardingEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
     }
+
+    fun getActiveUntil(context: Context): Long =
+        prefs(context).getLong(KEY_ACTIVE_UNTIL, 0L)
+
+    fun setActiveUntil(context: Context, until: Long) {
+        prefs(context).edit().putLong(KEY_ACTIVE_UNTIL, until).apply()
+    }
+
+    fun isForwardingActive(context: Context): Boolean =
+        isForwardingEnabled(context) || System.currentTimeMillis() < getActiveUntil(context)
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -448,7 +460,7 @@ class SmsReceiver : BroadcastReceiver() {
                 LogStore.addReceived(context,
                     ReceivedEntry(System.currentTimeMillis(), sender, body, matched, label))
 
-                if (RulesStore.isForwardingEnabled(context)) {
+                if (RulesStore.isForwardingActive(context)) {
                     for (rule in matches) {
                         val entryId = UUID.randomUUID().toString()
                         val channel = when (rule.forwardVia) {
@@ -519,6 +531,15 @@ fun AppScreen() {
     var permissionsGranted by remember { mutableStateOf(hasRequiredPermissions(context)) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var refreshTick by remember { mutableStateOf(0) }
+    var activeUntil by remember { mutableStateOf(RulesStore.getActiveUntil(context)) }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -555,6 +576,17 @@ fun AppScreen() {
                         rules = rules,
                         forwardingEnabled = forwardingEnabled,
                         permissionsGranted = permissionsGranted,
+                        activeUntil = activeUntil,
+                        nowMs = nowMs,
+                        onActivateFor = { durationMs ->
+                            val until = System.currentTimeMillis() + durationMs
+                            activeUntil = until
+                            RulesStore.setActiveUntil(context, until)
+                        },
+                        onStopTemporary = {
+                            activeUntil = 0L
+                            RulesStore.setActiveUntil(context, 0L)
+                        },
                         onToggleForwarding = {
                             forwardingEnabled = it
                             RulesStore.setForwardingEnabled(context, it)
@@ -587,12 +619,16 @@ fun AppScreen() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RulesTab(
     rules: List<Rule>, forwardingEnabled: Boolean, permissionsGranted: Boolean,
+    activeUntil: Long, nowMs: Long,
+    onActivateFor: (Long) -> Unit, onStopTemporary: () -> Unit,
     onToggleForwarding: (Boolean) -> Unit, onRequestPermissions: () -> Unit,
     onToggleRule: (Rule, Boolean) -> Unit, onEdit: (Rule) -> Unit, onDelete: (Rule) -> Unit
 ) {
+    val tempActive = !forwardingEnabled && activeUntil > nowMs
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -603,11 +639,45 @@ fun RulesTab(
                 Row(modifier = Modifier.fillMaxWidth().padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Transfert active", fontWeight = FontWeight.Bold)
+                        Text("Transfert active (permanent)", fontWeight = FontWeight.Bold)
                         Text("Transferer les SMS correspondant aux regles",
                             style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(checked = forwardingEnabled, onCheckedChange = onToggleForwarding)
+                }
+            }
+        }
+        if (!forwardingEnabled) {
+            item {
+                Card {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text("Activation temporaire", fontWeight = FontWeight.Bold)
+                        if (tempActive) {
+                            Spacer(Modifier.height(4.dp))
+                            Text("Actif encore ${fmtDuration(activeUntil - nowMs)}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.height(8.dp))
+                            Button(onClick = onStopTemporary) { Text("Arreter maintenant") }
+                        } else {
+                            Text("Activer le transfert pour une duree, puis coupure automatique.",
+                                style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(8.dp))
+                            val options = listOf(
+                                "30 min" to 30L * 60_000,
+                                "1h" to 60L * 60_000,
+                                "2h" to 120L * 60_000,
+                                "4h" to 240L * 60_000,
+                                "8h" to 480L * 60_000
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                options.forEach { (lbl, ms) ->
+                                    AssistChip(onClick = { onActivateFor(ms) }, label = { Text(lbl) })
+                                }
+                            }
+                            CustomDurationRow(onActivateFor)
+                        }
+                    }
                 }
             }
         }
@@ -943,6 +1013,35 @@ fun RuleEditorDialog(initial: Rule?, onDismiss: () -> Unit, onSave: (Rule) -> Un
             }
         }
     )
+}
+
+@Composable
+fun CustomDurationRow(onActivateFor: (Long) -> Unit) {
+    var minutes by rememberSaveable { mutableStateOf("") }
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = minutes,
+            onValueChange = { minutes = it.filter { c -> c.isDigit() }.take(5) },
+            label = { Text("Minutes") }, singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.weight(1f)
+        )
+        Button(
+            onClick = { (minutes.toLongOrNull() ?: 0L).let { if (it > 0) onActivateFor(it * 60_000) } },
+            enabled = (minutes.toLongOrNull() ?: 0L) > 0
+        ) { Text("Activer") }
+    }
+}
+
+private fun fmtDuration(ms: Long): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, s)
+    else String.format("%02d:%02d", m, s)
 }
 
 private val timeFmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault())
