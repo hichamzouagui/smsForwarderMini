@@ -252,8 +252,10 @@ object ForwardManager {
             return
         }
         try {
-            @Suppress("DEPRECATION")
-            val sm = SmsManager.getDefault()
+                val sm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                context.getSystemService(SmsManager::class.java)
+            else
+                @Suppress("DEPRECATION") SmsManager.getDefault()
             val parts = sm.divideMessage(text)
             val sentIntent = Intent(context, SmsSentReceiver::class.java).apply {
                 action = ACTION_SENT
