@@ -12,6 +12,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Telephony
 import android.telephony.SmsManager
 import android.util.Log
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -37,6 +40,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -45,11 +50,19 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.Properties
 import java.util.UUID
+import javax.mail.Authenticator
+import javax.mail.Message
+import javax.mail.PasswordAuthentication
+import javax.mail.Session
+import javax.mail.Transport
+import javax.mail.internet.InternetAddress
+import javax.mail.internet.MimeMessage
 
 /* ======================= MODELE ======================= */
 
-enum class ForwardVia { SMS, WHATSAPP }
+enum class ForwardVia { SMS, WHATSAPP, EMAIL }
 enum class MatchMode { ANY, ALL }
 
 data class Rule(
@@ -59,7 +72,7 @@ data class Rule(
     val senderFilter: String = "",
     val keywordFilter: String = "",
     val matchMode: MatchMode = MatchMode.ANY,
-    val forwardVia: ForwardVia = ForwardVia.SMS,
+    val forwardVia: ForwardVia = ForwardVia.EMAIL,
     val destination: String = ""
 ) {
     fun matches(sender: String, body: String): Boolean {
@@ -93,8 +106,8 @@ data class Rule(
             keywordFilter = o.optString("keywordFilter", ""),
             matchMode = runCatching { MatchMode.valueOf(o.optString("matchMode", "ANY")) }
                 .getOrDefault(MatchMode.ANY),
-            forwardVia = runCatching { ForwardVia.valueOf(o.optString("forwardVia", "SMS")) }
-                .getOrDefault(ForwardVia.SMS),
+            forwardVia = runCatching { ForwardVia.valueOf(o.optString("forwardVia", "EMAIL")) }
+                .getOrDefault(ForwardVia.EMAIL),
             destination = o.optString("destination", "")
         )
     }
@@ -129,6 +142,42 @@ object RulesStore {
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+}
+
+/* ======================= CONFIG EMAIL ======================= */
+
+data class EmailConfig(
+    val host: String = "smtp.gmail.com",
+    val port: Int = 465,
+    val useSsl: Boolean = true,
+    val username: String = "",
+    val password: String = "",
+    val fromAddress: String = ""
+) {
+    fun isComplete() = host.isNotBlank() && port > 0 && username.isNotBlank() && password.isNotBlank()
+}
+
+object EmailStore {
+    private const val PREFS = "sms_forwarder_email"
+
+    fun load(context: Context): EmailConfig {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return EmailConfig(
+            host = p.getString("host", "smtp.gmail.com") ?: "smtp.gmail.com",
+            port = p.getInt("port", 465),
+            useSsl = p.getBoolean("useSsl", true),
+            username = p.getString("username", "") ?: "",
+            password = p.getString("password", "") ?: "",
+            fromAddress = p.getString("fromAddress", "") ?: ""
+        )
+    }
+
+    fun save(context: Context, c: EmailConfig) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("host", c.host).putInt("port", c.port).putBoolean("useSsl", c.useSsl)
+            .putString("username", c.username).putString("password", c.password)
+            .putString("fromAddress", c.fromAddress).apply()
+    }
 }
 
 /* ======================= HISTORIQUES (LOGS) ======================= */
@@ -243,7 +292,55 @@ object ForwardManager {
         when (rule.forwardVia) {
             ForwardVia.SMS -> sendSms(context, rule.destination, text, entryId)
             ForwardVia.WHATSAPP -> notifyWhatsApp(context, rule.destination, text)
+            ForwardVia.EMAIL -> sendEmail(context, rule.destination, "SMS de $sender", text, entryId)
         }
+    }
+
+    private fun sendEmail(context: Context, to: String, subject: String, text: String, entryId: String) {
+        val cfg = EmailStore.load(context)
+        if (!cfg.isComplete()) {
+            LogStore.updateTransferStatus(context, entryId, TransferStatus.FAILED,
+                "Config email incomplete (onglet Email)")
+            return
+        }
+        if (to.isBlank()) {
+            LogStore.updateTransferStatus(context, entryId, TransferStatus.FAILED, "Destinataire vide")
+            return
+        }
+        try {
+            sendMail(cfg, to, subject, text)
+            LogStore.updateTransferStatus(context, entryId, TransferStatus.SUCCESS, "Email envoye a $to")
+        } catch (e: Exception) {
+            Log.e(TAG, "Echec email", e)
+            LogStore.updateTransferStatus(context, entryId, TransferStatus.FAILED, "Erreur : ${e.message}")
+        }
+    }
+
+    fun sendMail(cfg: EmailConfig, to: String, subject: String, text: String) {
+        val props = Properties().apply {
+            put("mail.smtp.auth", "true")
+            put("mail.smtp.host", cfg.host)
+            put("mail.smtp.port", cfg.port.toString())
+            put("mail.smtp.connectiontimeout", "15000")
+            put("mail.smtp.timeout", "15000")
+            put("mail.smtp.writetimeout", "15000")
+            if (cfg.useSsl) {
+                put("mail.smtp.ssl.enable", "true")
+                put("mail.smtp.socketFactory.port", cfg.port.toString())
+                put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory")
+            } else {
+                put("mail.smtp.starttls.enable", "true")
+            }
+        }
+        val session = Session.getInstance(props, object : Authenticator() {
+            override fun getPasswordAuthentication() = PasswordAuthentication(cfg.username, cfg.password)
+        })
+        val msg = MimeMessage(session)
+        msg.setFrom(InternetAddress(cfg.fromAddress.ifBlank { cfg.username }))
+        msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to))
+        msg.subject = subject
+        msg.setText(text, "UTF-8")
+        Transport.send(msg)
     }
 
     private fun sendSms(context: Context, destination: String, text: String, entryId: String) {
@@ -252,7 +349,7 @@ object ForwardManager {
             return
         }
         try {
-                val sm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            val sm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                 context.getSystemService(SmsManager::class.java)
             else
                 @Suppress("DEPRECATION") SmsManager.getDefault()
@@ -306,13 +403,13 @@ object ForwardManager {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Transferts WhatsApp", NotificationManager.IMPORTANCE_HIGH)
+                NotificationChannel(CHANNEL_ID, "Transferts", NotificationManager.IMPORTANCE_HIGH)
             )
         }
     }
 }
 
-/* ======================= RECEPTEUR RESULTAT ENVOI ======================= */
+/* ======================= RECEPTEUR RESULTAT ENVOI SMS ======================= */
 
 class SmsSentReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -340,37 +437,71 @@ class SmsReceiver : BroadcastReceiver() {
         val body = messages.joinToString("") { it.messageBody ?: "" }
         if (sender.isBlank() && body.isBlank()) return
 
-        val rules = RulesStore.loadRules(context)
-        val matches = rules.filter { it.matches(sender, body) }
-        val matched = matches.isNotEmpty()
-        val label = if (matched) matches.first().label.ifBlank { "(sans nom)" } else ""
+        val pending = goAsync()
+        Thread {
+            try {
+                val rules = RulesStore.loadRules(context)
+                val matches = rules.filter { it.matches(sender, body) }
+                val matched = matches.isNotEmpty()
+                val label = if (matched) matches.first().label.ifBlank { "(sans nom)" } else ""
 
-        LogStore.addReceived(context, ReceivedEntry(System.currentTimeMillis(), sender, body, matched, label))
+                LogStore.addReceived(context,
+                    ReceivedEntry(System.currentTimeMillis(), sender, body, matched, label))
 
-        if (!RulesStore.isForwardingEnabled(context)) return
-
-        for (rule in matches) {
-            val entryId = UUID.randomUUID().toString()
-            val channel = if (rule.forwardVia == ForwardVia.SMS) "SMS" else "WhatsApp"
-            val status = if (rule.forwardVia == ForwardVia.SMS) TransferStatus.PENDING else TransferStatus.NOTIFIED
-            val detail = if (rule.forwardVia == ForwardVia.SMS) "Envoi en cours..." else "Notification affichee"
-            LogStore.addTransfer(
-                context,
-                TransferEntry(entryId, System.currentTimeMillis(),
-                    rule.label.ifBlank { "(sans nom)" }, channel, rule.destination, status, detail)
-            )
-            ForwardManager.forward(context, rule, sender, body, entryId)
-        }
+                if (RulesStore.isForwardingEnabled(context)) {
+                    for (rule in matches) {
+                        val entryId = UUID.randomUUID().toString()
+                        val channel = when (rule.forwardVia) {
+                            ForwardVia.SMS -> "SMS"
+                            ForwardVia.WHATSAPP -> "WhatsApp"
+                            ForwardVia.EMAIL -> "Email"
+                        }
+                        val status = if (rule.forwardVia == ForwardVia.WHATSAPP)
+                            TransferStatus.NOTIFIED else TransferStatus.PENDING
+                        val detail = when (rule.forwardVia) {
+                            ForwardVia.WHATSAPP -> "Notification affichee"
+                            ForwardVia.EMAIL -> "Envoi email en cours..."
+                            ForwardVia.SMS -> "Envoi en cours..."
+                        }
+                        LogStore.addTransfer(context, TransferEntry(entryId, System.currentTimeMillis(),
+                            rule.label.ifBlank { "(sans nom)" }, channel, rule.destination, status, detail))
+                        ForwardManager.forward(context, rule, sender, body, entryId)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("SmsReceiver", "Erreur traitement", e)
+            } finally {
+                pending.finish()
+            }
+        }.start()
     }
 }
 
 /* ======================= INTERFACE ======================= */
 
+val BlueColors = lightColorScheme(
+    primary = Color(0xFF1565C0),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFD4E3FF),
+    onPrimaryContainer = Color(0xFF001C3B),
+    secondary = Color(0xFF1976D2),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFCFE4FF),
+    onSecondaryContainer = Color(0xFF001D36),
+    background = Color(0xFFF7FAFF),
+    onBackground = Color(0xFF1A1C1E),
+    surface = Color(0xFFF7FAFF),
+    onSurface = Color(0xFF1A1C1E),
+    surfaceVariant = Color(0xFFDDE3EC),
+    error = Color(0xFFC62828),
+    onError = Color.White
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = BlueColors) {
                 Surface(modifier = Modifier.fillMaxSize()) { AppScreen() }
             }
         }
@@ -398,7 +529,7 @@ fun AppScreen() {
         RulesStore.saveRules(context, newRules)
     }
 
-    val tabs = listOf("Regles", "SMS recus", "Transferts")
+    val tabs = listOf("Regles", "Email", "Recus", "Transferts")
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("SMS Forwarder") }) },
@@ -411,7 +542,7 @@ fun AppScreen() {
         }
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            TabRow(selectedTabIndex = selectedTab) {
+            ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 0.dp) {
                 tabs.forEachIndexed { i, t ->
                     Tab(selected = selectedTab == i,
                         onClick = { selectedTab = i; refreshTick++ },
@@ -435,8 +566,9 @@ fun AppScreen() {
                         onEdit = { editing = it; showEditor = true },
                         onDelete = { persist(rules.filterNot { r -> r.id == it.id }) }
                     )
-                    1 -> ReceivedTab(refreshTick) { refreshTick++ }
-                    2 -> TransfersTab(refreshTick) { refreshTick++ }
+                    1 -> EmailTab()
+                    2 -> ReceivedTab(refreshTick) { refreshTick++ }
+                    3 -> TransfersTab(refreshTick) { refreshTick++ }
                 }
             }
         }
@@ -486,7 +618,7 @@ fun RulesTab(
                     Column(Modifier.padding(16.dp)) {
                         Text("Permissions requises", fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onErrorContainer)
-                        Text("Acces aux SMS et envoi de SMS necessaires.",
+                        Text("Acces aux SMS necessaire pour lire les messages entrants.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer)
                         Spacer(Modifier.height(8.dp))
@@ -525,7 +657,9 @@ fun RuleCard(rule: Rule, onToggle: (Boolean) -> Unit, onEdit: () -> Unit, onDele
                 Text("Texte contient : ${rule.keywordFilter}", style = MaterialTheme.typography.bodySmall)
             Text("Critere : " + if (rule.matchMode == MatchMode.ANY) "un des deux" else "les deux",
                 style = MaterialTheme.typography.bodySmall)
-            val canal = if (rule.forwardVia == ForwardVia.SMS) "SMS" else "WhatsApp"
+            val canal = when (rule.forwardVia) {
+                ForwardVia.SMS -> "SMS"; ForwardVia.WHATSAPP -> "WhatsApp"; ForwardVia.EMAIL -> "Email"
+            }
             Text("Transfert : $canal -> ${rule.destination}", style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(8.dp))
             Row {
@@ -539,6 +673,95 @@ fun RuleCard(rule: Rule, onToggle: (Boolean) -> Unit, onEdit: () -> Unit, onDele
                 }
             }
         }
+    }
+}
+
+@Composable
+fun EmailTab() {
+    val context = LocalContext.current
+    val initial = remember { EmailStore.load(context) }
+    var host by rememberSaveable { mutableStateOf(initial.host) }
+    var port by rememberSaveable { mutableStateOf(initial.port.toString()) }
+    var useSsl by rememberSaveable { mutableStateOf(initial.useSsl) }
+    var username by rememberSaveable { mutableStateOf(initial.username) }
+    var password by rememberSaveable { mutableStateOf(initial.password) }
+    var from by rememberSaveable { mutableStateOf(initial.fromAddress) }
+    var testTo by rememberSaveable { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+
+    fun currentCfg() = EmailConfig(host.trim(), port.toIntOrNull() ?: 465, useSsl,
+        username.trim(), password, from.trim())
+
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("Compte expediteur (SMTP)", style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold)
+        OutlinedTextField(host, { host = it }, label = { Text("Serveur SMTP") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(port, { port = it.filter { c -> c.isDigit() } },
+            label = { Text("Port") }, singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth())
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("SSL (recommande)", modifier = Modifier.weight(1f))
+            Switch(checked = useSsl, onCheckedChange = { useSsl = it })
+        }
+        OutlinedTextField(username, { username = it }, label = { Text("Email expediteur") },
+            singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(password, { password = it },
+            label = { Text("Mot de passe d'application") },
+            singleLine = true, visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(from, { from = it },
+            label = { Text("Adresse 'De' (optionnel)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+
+        Button(onClick = {
+            EmailStore.save(context, currentCfg())
+            status = "Configuration enregistree."
+        }, modifier = Modifier.fillMaxWidth()) { Text("Enregistrer") }
+
+        HorizontalDivider()
+
+        Text("Tester l'envoi", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        OutlinedTextField(testTo, { testTo = it }, label = { Text("Email de test (destinataire)") },
+            singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            modifier = Modifier.fillMaxWidth())
+        Button(onClick = {
+            val cfg = currentCfg()
+            EmailStore.save(context, cfg)
+            status = "Envoi du test en cours..."
+            Thread {
+                val res = try {
+                    ForwardManager.sendMail(cfg, testTo.trim(), "Test SMS Forwarder",
+                        "Ceci est un email de test de SMS Forwarder.")
+                    "Test envoye avec succes !"
+                } catch (e: Exception) {
+                    "Echec : ${e.message}"
+                }
+                Handler(Looper.getMainLooper()).post { status = res }
+            }.start()
+        }, modifier = Modifier.fillMaxWidth(), enabled = testTo.isNotBlank()) {
+            Text("Envoyer un email de test")
+        }
+
+        if (status.isNotBlank()) {
+            Text(status, style = MaterialTheme.typography.bodyMedium,
+                color = if (status.startsWith("Echec")) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.primary)
+        }
+
+        HorizontalDivider()
+        Text(
+            "Astuce Gmail : activez la validation en 2 etapes sur votre compte Google, " +
+                "puis creez un \"mot de passe d'application\" (16 caracteres) a coller dans le champ " +
+                "mot de passe. Serveur smtp.gmail.com, port 465, SSL active.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline
+        )
+        Spacer(Modifier.height(24.dp))
     }
 }
 
@@ -651,6 +874,10 @@ fun RuleEditorDialog(initial: Rule?, onDismiss: () -> Unit, onSave: (Rule) -> Un
     var destination by rememberSaveable { mutableStateOf(base.destination) }
 
     val canSave = destination.isNotBlank() && (sender.isNotBlank() || keyword.isNotBlank())
+    val destLabel = when (forwardVia) {
+        ForwardVia.EMAIL -> "Email du destinataire"
+        else -> "Destinataire (n0 de telephone)"
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -690,22 +917,28 @@ fun RuleEditorDialog(initial: Rule?, onDismiss: () -> Unit, onSave: (Rule) -> Un
 
                 Text("Canal de transfert", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = forwardVia == ForwardVia.SMS,
-                        onClick = { forwardVia = ForwardVia.SMS }, label = { Text("SMS") })
+                    FilterChip(selected = forwardVia == ForwardVia.EMAIL,
+                        onClick = { forwardVia = ForwardVia.EMAIL }, label = { Text("Email") })
                     FilterChip(selected = forwardVia == ForwardVia.WHATSAPP,
                         onClick = { forwardVia = ForwardVia.WHATSAPP }, label = { Text("WhatsApp") })
+                    FilterChip(selected = forwardVia == ForwardVia.SMS,
+                        onClick = { forwardVia = ForwardVia.SMS }, label = { Text("SMS") })
                 }
 
                 OutlinedTextField(value = destination, onValueChange = { destination = it },
-                    label = { Text("Destinataire (n0 de telephone)") },
-                    placeholder = { Text("format international, ex. +33612345678") },
+                    label = { Text(destLabel) },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
 
-                if (forwardVia == ForwardVia.WHATSAPP) {
-                    Text("WhatsApp : une notification apparaitra a chaque message ; " +
-                        "appuyez dessus pour confirmer l'envoi.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline)
+                when (forwardVia) {
+                    ForwardVia.EMAIL -> Text(
+                        "Email : configurez d'abord le compte expediteur dans l'onglet Email.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                    ForwardVia.WHATSAPP -> Text(
+                        "WhatsApp : une notification apparaitra ; appuyez dessus pour confirmer l'envoi.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                    ForwardVia.SMS -> Text(
+                        "SMS : peut etre bloque par certains telephones (Samsung).",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
                 }
             }
         }
@@ -716,7 +949,7 @@ private val timeFmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault())
 private fun fmt(t: Long): String = timeFmt.format(Date(t))
 
 private fun requiredPermissions(): Array<String> {
-    val base = mutableListOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS)
+    val base = mutableListOf(Manifest.permission.RECEIVE_SMS)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         base.add(Manifest.permission.POST_NOTIFICATIONS)
     }
